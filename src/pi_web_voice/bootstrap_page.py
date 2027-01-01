@@ -171,7 +171,7 @@ def render_bootstrap_html(*, title: str = "Wilhelm Künstlich — Connecting to 
       <div class="mark">W</div>
       <div>
         <h1>{safe_title}</h1>
-        <div class="sub" id="wk-sub">Pi Web inside Docker Sandbox · Local speech &amp; host Chrome MCP on Windows</div>
+        <div class="sub" id="wk-sub">Pi Web inside Docker Sandbox · Local speech &amp; host Chrome MCP</div>
       </div>
     </div>
 

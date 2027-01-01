@@ -50,12 +50,12 @@ pi-web-voice --sandbox my-pi --speech-server-url http://127.0.0.1:7900
 
 ```bash
 docker network create pi-voice
-# Thin CPU speech server (<500 MB) sharing a named volume for lazy first-run model downloads
+# Thin CPU speech server (<500 MB, linux/amd64 & linux/arm64) sharing a named volume for lazy first-run model downloads
 docker run -d --name local-speech-server --network pi-voice \
   -p 127.0.0.1:7900:7900 -v local-speech-data:/data \
   ghcr.io/zubtsov/local-speech-server:latest --stt-model tinyasr --tts-engine piper
 
-# Thin pure-Python Alpine gateway (~80-90 MB)
+# Thin pure-Python Alpine gateway (~80-90 MB, linux/amd64 & linux/arm64)
 docker run --rm --name pi-web-voice --network pi-voice \
   --add-host=host.docker.internal:host-gateway \
   -p 127.0.0.1:7860:7860 -v pi-web-voice-data:/data \
