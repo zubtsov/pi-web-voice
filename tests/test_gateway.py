@@ -893,6 +893,9 @@ def test_preferences_cookie_restore_waits_for_actual_cookie(tmp_path):
     assert prefs.language == "en"
     prefs.restore_from_cookie_value(json.dumps({"language": "de"}))
     assert prefs.language == "de"
+    prefs.update({"language": "ru"}, preload=False)
+    prefs.restore_from_cookie_value(json.dumps({"language": "en"}))
+    assert prefs.language == "ru"
     state.close()
 
 

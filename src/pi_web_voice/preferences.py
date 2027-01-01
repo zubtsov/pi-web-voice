@@ -290,6 +290,8 @@ class VoicePreferences:
             saved = decode_settings_cookie(raw_cookie)
             if not saved:
                 return
+            with self._lock:
+                self._cookie_restored = True
             self._update_locked(saved, preload=False)
 
     def update(
