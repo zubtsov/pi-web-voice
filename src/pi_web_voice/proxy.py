@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import anyio
 import httpx
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -33,6 +34,20 @@ _INJECTION_SNIPPET = (
 _BODY_CLOSE_RE = re.compile(rb"</body>", re.IGNORECASE)
 
 
+class _UpstreamStreamingResponse(StreamingResponse):
+    """Streaming response that always closes the upstream response on exit."""
+
+    def __init__(self, *args: Any, upstream_resp: httpx.Response, **kwargs: Any) -> None:
+        self._upstream_resp = upstream_resp
+        super().__init__(*args, **kwargs)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._upstream_resp.aclose()
+
+
 def inject_extension_assets(html_bytes: bytes) -> bytes:
     """Insert Wilhelm's CSS/JS tags before ``</body>`` (idempotent)."""
     if b"/wk/assets/wilhelm-extension.js" in html_bytes:
@@ -55,31 +70,30 @@ def should_inject_html(path: str, content_type: str) -> bool:
     return True
 
 
+def _strip_token_from_url(raw_url: str) -> str:
+    parsed = urlsplit(raw_url)
+    if not parsed.query:
+        return raw_url
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    if not any(key == "token" for key, _value in pairs):
+        return raw_url
+    filtered = [(key, value) for key, value in pairs if key != "token"]
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urlencode(filtered), parsed.fragment)
+    )
+
+
 def rewrite_upstream_headers(request: Request, upstream_url: str) -> dict[str, str]:
-    """Align ``Host``/``Origin``/``Referer`` with upstream authority to satisfy CSRF checks."""
+    """Forward client Host/Origin unchanged so upstream host/CSRF checks remain effective."""
     parsed = urlsplit(upstream_url)
-    upstream_authority = parsed.netloc
-    upstream_origin = f"{parsed.scheme}://{upstream_authority}"
     headers: dict[str, str] = {}
     for key, value in request.headers.items():
         lower = key.lower()
-        if lower in _HOP_BY_HOP_HEADERS or lower in ("host", "content-length", "accept-encoding"):
+        if lower in _HOP_BY_HOP_HEADERS or lower in ("content-length", "accept-encoding"):
             continue
-        if lower == "origin":
-            headers[key] = upstream_origin
-            continue
-        if lower == "referer":
-            try:
-                ref = urlsplit(value)
-                ref_path = ref.path or "/"
-                if ref.query:
-                    ref_path += f"?{ref.query}"
-                headers[key] = f"{upstream_origin}{ref_path}"
-            except ValueError:
-                headers[key] = upstream_origin + "/"
-            continue
-        headers[key] = value
-    headers["Host"] = upstream_authority
+        headers[key] = _strip_token_from_url(value) if lower == "referer" else value
+    if not any(key.lower() == "host" for key in headers):
+        headers["Host"] = parsed.netloc
     # Avoid compressed HTML so injection never has to decode br/gzip.
     headers["Accept-Encoding"] = "identity"
     return headers
@@ -168,26 +182,56 @@ class PiWebProxy:
                 return HTMLResponse(
                     render_bootstrap_html(title=self._bootstrap_title), status_code=200
                 )
-            snap = self._bridge.snapshot()
+            snap = await anyio.to_thread.run_sync(self._bridge.snapshot)
             return JSONResponse(
                 {"error": snap.message, "bridge": snap.to_dict()},
                 status_code=503,
             )
 
-        target_url = f"{upstream_base}{path}"
+        raw_path_value = request.scope.get("raw_path")
+        if isinstance(raw_path_value, (bytes, bytearray)) and raw_path_value:
+            upstream_path = raw_path_value.decode("latin-1")
+            if not upstream_path.startswith("/"):
+                upstream_path = "/" + upstream_path.lstrip("/")
+        else:
+            upstream_path = path
+        target_url = f"{upstream_base}{upstream_path}"
         if request.url.query:
-            target_url += f"?{request.url.query}"
+            raw_query = request.url.query
+            pairs = parse_qsl(raw_query, keep_blank_values=True)
+            if any(k == "token" for k, _value in pairs):
+                filtered = [(k, v) for k, v in pairs if k != "token"]
+                if filtered:
+                    target_url += "?" + urlencode(filtered)
+            else:
+                target_url += "?" + raw_query
 
         client = self._get_client()
         fwd_headers = rewrite_upstream_headers(request, upstream_base)
-        body = await request.body()
+        content_length = request.headers.get("content-length")
+        has_body = request.method not in ("GET", "HEAD") and (
+            content_length not in (None, "0") or bool(request.headers.get("transfer-encoding"))
+        )
+        content: Any = None
+        if has_body:
+            if content_length is not None:
+                fwd_headers["Content-Length"] = content_length
+
+            async def _stream_body():
+                # Let body-limit and disconnect errors propagate so httpx
+                # aborts the upstream request instead of sending a truncated body.
+                async for chunk in request.stream():
+                    if chunk:
+                        yield chunk
+
+            content = _stream_body()
 
         try:
             upstream_req = client.build_request(
                 request.method,
                 target_url,
                 headers=fwd_headers,
-                content=body if body else None,
+                content=content,
             )
             upstream_resp = await client.send(upstream_req, stream=True)
         except httpx.HTTPError as exc:
@@ -198,10 +242,11 @@ class PiWebProxy:
                 return HTMLResponse(
                     render_bootstrap_html(title=self._bootstrap_title), status_code=200
                 )
+            snap = await anyio.to_thread.run_sync(self._bridge.snapshot)
             return JSONResponse(
                 {
                     "error": f"Pi Web upstream unavailable ({exc})",
-                    "bridge": self._bridge.snapshot().to_dict(),
+                    "bridge": snap.to_dict(),
                 },
                 status_code=502,
             )
@@ -216,11 +261,10 @@ class PiWebProxy:
                             yield chunk
                 except httpx.HTTPError:
                     pass
-                finally:
-                    await upstream_resp.aclose()
 
-            stream_resp = StreamingResponse(
+            stream_resp = _UpstreamStreamingResponse(
                 _stream_sse(),
+                upstream_resp=upstream_resp,
                 status_code=upstream_resp.status_code,
                 media_type="text/event-stream",
             )
@@ -232,16 +276,51 @@ class PiWebProxy:
             )
             return stream_resp
 
-        try:
-            raw_body = await upstream_resp.aread()
-        finally:
+        no_body = request.method == "HEAD" or upstream_resp.status_code in (204, 205, 304)
+        if no_body:
             await upstream_resp.aclose()
+            resp = Response(
+                status_code=upstream_resp.status_code,
+                media_type=content_type or None,
+            )
+            apply_response_headers(
+                resp,
+                upstream_resp.headers,
+                upstream_url=upstream_base,
+                drop_length=False,
+            )
+            return resp
 
         if should_inject_html(path, content_type):
+            try:
+                raw_body = await upstream_resp.aread()
+            finally:
+                await upstream_resp.aclose()
             raw_body = inject_extension_assets(raw_body)
+            resp = Response(
+                content=raw_body,
+                status_code=upstream_resp.status_code,
+                media_type=content_type or None,
+            )
+            apply_response_headers(
+                resp,
+                upstream_resp.headers,
+                upstream_url=upstream_base,
+                drop_length=True,
+            )
+            return resp
 
-        resp = Response(
-            content=raw_body,
+        async def _stream_response():
+            try:
+                async for chunk in upstream_resp.aiter_bytes():
+                    if chunk:
+                        yield chunk
+            except httpx.HTTPError:
+                pass
+
+        resp = _UpstreamStreamingResponse(
+            _stream_response(),
+            upstream_resp=upstream_resp,
             status_code=upstream_resp.status_code,
             media_type=content_type or None,
         )
@@ -249,6 +328,6 @@ class PiWebProxy:
             resp,
             upstream_resp.headers,
             upstream_url=upstream_base,
-            drop_length=True,
+            drop_length=bool(upstream_resp.headers.get("content-encoding")),
         )
         return resp

@@ -725,6 +725,7 @@ vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
     { kind: "send", text: "complete recognized sentence", attachments: ["voice-note.png"] },
   ]);
   assert.equal(ext.state.transcribing, false);
+  assert.equal(ext.ttsQueue._muted, false, "TTS must be unmuted after successful transcription");
   assert.equal(inlineTalk.disabled, false, "Talk is re-enabled after submit completes");
   assert.equal(inlineTalk.children[0].textContent, "Talk");
   assert.equal(idleSendBtn.classList.contains("wk-send-armed"), false, "Send armed class cleared after submit");

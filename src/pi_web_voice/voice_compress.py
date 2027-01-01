@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from local_speech_server.languages import normalize_language
@@ -209,8 +209,9 @@ async def _resolve_session_context(
 
     if session_id:
         try:
+            encoded_session = quote(session_id, safe="")
             st = await client.get(
-                f"{upstream_url}/api/agent/{session_id}?systemPrompt=0",
+                f"{upstream_url}/api/agent/{encoded_session}?systemPrompt=0",
                 headers={"Host": headers["Host"], "Accept-Encoding": "identity"},
                 timeout=min(timeout, 3.0),
             )
@@ -311,9 +312,10 @@ async def _compress_via_pi_web(
 
         collected: list[str] = []
         final_text = ""
+        encoded_tmp_session = quote(tmp_session_id, safe="")
         async with client.stream(
             "GET",
-            f"{base}/api/agent/{tmp_session_id}/events",
+            f"{base}/api/agent/{encoded_tmp_session}/events",
             headers={"Host": headers["Host"], "Accept": "text/event-stream"},
             timeout=timeout,
         ) as sse:
@@ -350,7 +352,7 @@ async def _compress_via_pi_web(
         if tmp_session_id:
             try:
                 await client.post(
-                    f"{base}/api/agent/{tmp_session_id}",
+                    f"{base}/api/agent/{quote(tmp_session_id, safe='')}",
                     headers=headers,
                     json={"type": "abort"},
                     timeout=3.0,

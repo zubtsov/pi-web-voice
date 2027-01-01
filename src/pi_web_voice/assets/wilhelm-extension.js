@@ -265,7 +265,8 @@
             if (this._drainId === drainId) {
               this._playing = false;
               this._onPlaybackChange();
-              if (!this._muted && !this._queue.length) this._onStatus("Ready");
+              if (!this._muted && this._queue.length) void this._drain();
+              else if (!this._muted) this._onStatus("Ready");
             }
           }
         })();
@@ -316,7 +317,8 @@
           if (this._drainId === drainId) {
             this._playing = false;
             this._onPlaybackChange();
-            if (!this._muted && !this._queue.length) this._onStatus("Ready");
+            if (!this._muted && this._queue.length) void this._drain();
+            else if (!this._muted) this._onStatus("Ready");
           }
         }
       })();
@@ -540,7 +542,6 @@
       this._generation += 1;
       this._drainId += 1;
       this._queue.length = 0;
-      this._muted = false;
       for (const ctrl of this._controllers) {
         try {
           ctrl.abort();
@@ -704,6 +705,8 @@
       this._onSpeechEnd = onSpeechEnd;
       this._onStatus = onStatus;
       this._active = false;
+      this._startPromise = null;
+      this._startToken = 0;
       this._stream = null;
       this._ctx = null;
       this._source = null;
@@ -764,6 +767,7 @@
 
     async start() {
       if (this._active) return true;
+      if (this._startPromise) return this._startPromise;
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         this._onStatus("Mic API unavailable");
         return false;
@@ -774,50 +778,79 @@
         return false;
       }
 
-      let stream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
-      } catch (err) {
-        this._onStatus(`Continuous mic error: ${err?.message || err}`);
-        return false;
-      }
-
-      const ctx = new AudioCtx();
-      const source = ctx.createMediaStreamSource(stream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      analyser.smoothingTimeConstant = 0;
-      source.connect(analyser);
-
-      let preRollStream = null;
-      if (typeof ctx.createDelay === "function" && typeof ctx.createMediaStreamDestination === "function") {
-        const delay = ctx.createDelay((VAD_CFG.PRE_ROLL_MS + 100) / 1000);
-        delay.delayTime.value = VAD_CFG.PRE_ROLL_MS / 1000;
-        const dest = ctx.createMediaStreamDestination();
-        source.connect(delay);
-        delay.connect(dest);
-        preRollStream = dest.stream;
-      }
-      if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+      const token = ++this._startToken;
+      const promise = (async () => {
+        let stream = null;
+        let ctx = null;
+        let source = null;
+        let committed = false;
         try {
-          await ctx.resume();
-        } catch (e) {}
-      }
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          });
+          if (token !== this._startToken) return false;
 
-      this._stream = stream;
-      this._ctx = ctx;
-      this._source = source;
-      this._analyser = analyser;
-      this._preRollStream = preRollStream;
-      this._buf = new Float32Array(analyser.fftSize);
-      this._resetTracking(performance.now());
-      this._active = true;
-      this._timer = window.setInterval(() => this._tick(), VAD_CFG.TICK_MS);
-      this._attachResumeListener(ctx);
-      this._onStatus("Continuous listening on");
-      return true;
+          ctx = new AudioCtx();
+          source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          analyser.smoothingTimeConstant = 0;
+          source.connect(analyser);
+
+          let preRollStream = null;
+          if (typeof ctx.createDelay === "function" && typeof ctx.createMediaStreamDestination === "function") {
+            const delay = ctx.createDelay((VAD_CFG.PRE_ROLL_MS + 100) / 1000);
+            delay.delayTime.value = VAD_CFG.PRE_ROLL_MS / 1000;
+            const dest = ctx.createMediaStreamDestination();
+            source.connect(delay);
+            delay.connect(dest);
+            preRollStream = dest.stream;
+          }
+          if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+            try {
+              await ctx.resume();
+            } catch (e) {}
+          }
+          if (token !== this._startToken) return false;
+
+          this._stream = stream;
+          this._ctx = ctx;
+          this._source = source;
+          this._analyser = analyser;
+          this._preRollStream = preRollStream;
+          this._buf = new Float32Array(analyser.fftSize);
+          this._resetTracking(performance.now());
+          this._active = true;
+          committed = true;
+          this._timer = window.setInterval(() => this._tick(), VAD_CFG.TICK_MS);
+          this._attachResumeListener(ctx);
+          this._onStatus("Continuous listening on");
+          return true;
+        } catch (err) {
+          if (token === this._startToken) this._onStatus(`Continuous mic error: ${err?.message || err}`);
+          return false;
+        } finally {
+          if (!committed) {
+            if (stream) {
+              try {
+                stream.getTracks().forEach((t) => t.stop());
+              } catch (e) {}
+            }
+            try {
+              source?.disconnect();
+            } catch (e) {}
+            try {
+              ctx?.close?.();
+            } catch (e) {}
+          }
+        }
+      })();
+      this._startPromise = promise;
+      try {
+        return await promise;
+      } finally {
+        if (this._startPromise === promise) this._startPromise = null;
+      }
     }
 
     _attachResumeListener(ctx) {
@@ -845,6 +878,9 @@
     }
 
     stop() {
+      if (!this._active && !this._startPromise) return;
+      this._startToken += 1;
+      this._startPromise = null;
       if (!this._active) return;
       this._active = false;
       this._clearResumeListener();
@@ -977,6 +1013,8 @@
     activeEventSource: null,
     isStreaming: false,
     recording: false,
+    startingRecording: false,
+    recordingStartToken: 0,
     transcribing: false,
     recordingUsesPreRoll: false,
     speakEnabled: true,
@@ -1752,11 +1790,13 @@
   }
 
   async function startRecording({ fromContinuous = false } = {}) {
-    if (state.recording || state.transcribing) return true;
+    if (state.recording || state.startingRecording || state.transcribing) return true;
     if (!navigator.mediaDevices?.getUserMedia) {
       setStatus("Mic API unavailable (open http://127.0.0.1)");
       return false;
     }
+    state.startingRecording = true;
+    const startToken = ++state.recordingStartToken;
     ttsQueue.mute();
     state.recordingCancelled = false;
     state.pendingBargeInMode = null;
@@ -1777,10 +1817,19 @@
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
       } catch (err) {
-        ttsQueue.unmute();
-        setStatus(`Mic error: ${err?.message || err}`);
+        if (startToken === state.recordingStartToken) {
+          state.startingRecording = false;
+          ttsQueue.unmute();
+          setStatus(`Mic error: ${err?.message || err}`);
+        }
         return false;
       }
+    }
+    if (startToken !== state.recordingStartToken) {
+      try {
+        stream.getTracks().forEach((t) => t.stop());
+      } catch (e) {}
+      return false;
     }
 
     const mimeType = preferredRecorderMime();
@@ -1789,8 +1838,11 @@
       recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
     } catch (err) {
       stream.getTracks().forEach((t) => t.stop());
-      ttsQueue.unmute();
-      setStatus(`Recorder error: ${err}`);
+      if (startToken === state.recordingStartToken) {
+        state.startingRecording = false;
+        ttsQueue.unmute();
+        setStatus(`Recorder error: ${err}`);
+      }
       return false;
     }
 
@@ -1798,6 +1850,7 @@
     state.mediaRecorder = recorder;
     state.mediaChunks = [];
     state.recording = true;
+    state.startingRecording = false;
     state.recordingUsesPreRoll = usedPreRoll;
     const dictationSession = beginDictationSession({
       fromContinuous,
@@ -1852,11 +1905,40 @@
       );
     };
 
-    recorder.start(200);
+    try {
+      recorder.start(200);
+    } catch (err) {
+      state.recording = false;
+      state.recordingUsesPreRoll = false;
+      state.mediaRecorder = null;
+      state.mediaChunks = [];
+      stopDictationPolling(dictationSession);
+      if (state.dictation === dictationSession) state.dictation = null;
+      revertDictationSession(dictationSession);
+      if (state.mediaStream) {
+        try {
+          state.mediaStream.getTracks().forEach((t) => t.stop());
+        } catch (e) {}
+        state.mediaStream = null;
+      }
+      ttsQueue.unmute();
+      updateDockButtons();
+      setStatus(`Recorder error: ${err?.message || err}`);
+      return false;
+    }
     return true;
   }
 
   function stopRecording({ cancel = false, bargeInMode = null } = {}) {
+    if (state.startingRecording) {
+      state.recordingStartToken += 1;
+      state.startingRecording = false;
+      state.recordingCancelled = true;
+      ttsQueue.unmute();
+      updateDockButtons();
+      setStatus("Recording cancelled");
+      return true;
+    }
     if (!state.recording || !state.mediaRecorder) return false;
     state.recordingCancelled = cancel;
     state.pendingBargeInMode = cancel ? null : bargeInMode;
@@ -1947,6 +2029,7 @@
       else if (!state.isStreaming) setStatus("Sent to Pi");
     } finally {
       state.transcribing = false;
+      ttsQueue.unmute();
       updateDockButtons();
     }
   }

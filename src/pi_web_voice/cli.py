@@ -136,9 +136,12 @@ def main(argv: list[str] | None = None) -> None:
         docker_auth=docker_auth,
     )
 
+    extra_hosts = tuple(
+        h.strip() for h in os.environ.get("PI_WEB_VOICE_ALLOWED_HOSTS", "").split(",") if h.strip()
+    )
     bridge: SandboxPiWebBridge | StaticUpstreamBridge
     if use_sandbox:
-        allowed_hosts = tuple(dict.fromkeys(("127.0.0.1", "localhost", args.host)))
+        allowed_hosts = tuple(dict.fromkeys(("127.0.0.1", "localhost", args.host, *extra_hosts)))
         bridge = SandboxPiWebBridge(
             sandbox=args.sandbox,
             sandbox_port=args.sandbox_port,
@@ -155,7 +158,21 @@ def main(argv: list[str] | None = None) -> None:
             sandbox_label=args.sandbox_label or args.sandbox,
         )
 
-    app = create_pi_web_gateway(state, bridge, auth_token=args.auth_token)
+    bind_host = args.host.strip() if not args.host.strip().startswith("-") else ""
+    gateway_hosts = tuple(
+        dict.fromkeys(
+            [
+                *extra_hosts,
+                *((bind_host,) if bind_host and bind_host not in {"0.0.0.0", "::", "[::]"} else ()),
+            ]
+        )
+    )
+    app = create_pi_web_gateway(
+        state,
+        bridge,
+        auth_token=args.auth_token,
+        allowed_hosts=gateway_hosts,
+    )
 
     print(f"pi-web-voice gateway: http://{args.host}:{args.port}")
     if use_sandbox:

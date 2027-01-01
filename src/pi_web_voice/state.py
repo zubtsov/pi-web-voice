@@ -119,6 +119,7 @@ class VoiceGatewayState:
                 resolved_voices,
                 engine=normalize_engine_id(tts_engine),
                 transcriber=self.transcriber,
+                auto_download=True,
             )
 
         self.audio_store = AudioStore(tts_dir, owns_dir=tts_dir is None)

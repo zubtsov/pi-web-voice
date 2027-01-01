@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import io
+import json
+import re
 import tempfile
 import threading
+import time
 import wave
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,6 +19,7 @@ import anyio
 import httpx
 from local_speech_server.core.audio_store import (
     DEFAULT_AUDIO_CACHE_MAX_ENTRIES,
+    DEFAULT_AUDIO_CACHE_MAX_ITEM_BYTES,
     AudioLruCache,
     CachedAudio,
 )
@@ -47,7 +52,11 @@ from pi_web_voice.preferences import (
     set_settings_cookie,
 )
 from pi_web_voice.proxy import PiWebProxy
-from pi_web_voice.security import TokenAuthMiddleware
+from pi_web_voice.security import (
+    HostValidationMiddleware,
+    SameOriginMutationMiddleware,
+    TokenAuthMiddleware,
+)
 from pi_web_voice.state import speaker_missing_engine_modules
 from pi_web_voice.voice_compress import compress_for_voice
 
@@ -55,15 +64,76 @@ __all__ = ["SETTINGS_COOKIE_NAME", "create_pi_web_gateway"]
 
 _ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 _MAX_AUDIO_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB defensive upload cap
+_MAX_JSON_BODY_BYTES = 1024 * 1024
+_MAX_AUDIO_JSON_BYTES = (_MAX_AUDIO_UPLOAD_BYTES * 4 // 3) + 1024 * 1024
+_MAX_PROXY_BODY_BYTES = 120 * 1024 * 1024
 _ALLOWED_ASSETS = {
     "wilhelm-extension.js": "application/javascript; charset=utf-8",
     "wilhelm-extension.css": "text/css; charset=utf-8",
 }
 
 
-async def _read_json_object(request: Request) -> tuple[dict[str, Any] | None, Response | None]:
+class _RequestBodyTooLarge(BaseException):
+    """Bypass Starlette's exception middleware so bounded_app returns 413."""
+
+    pass
+
+
+def _parse_bool(value: Any, *, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+    return bool(value)
+
+
+def _safe_upload_filename(raw: Any, default: str) -> str:
+    name = Path(str(raw or "").replace("\\", "/")).name
+    if not name or name in (".", "..") or "\x00" in name:
+        return default
+    return name
+
+
+async def _read_body_limited(request: Request, max_bytes: int) -> bytes | None:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_json_object(
+    request: Request,
+    *,
+    max_bytes: int = _MAX_JSON_BODY_BYTES,
+    too_large_message: str = "Request body too large",
+) -> tuple[dict[str, Any] | None, Response | None]:
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if not (
+        content_type == "application/json"
+        or (content_type.startswith("application/") and content_type.endswith("+json"))
+    ):
+        return None, JSONResponse(
+            {"error": "Content-Type must be application/json"}, status_code=415
+        )
+    raw = await _read_body_limited(request, max_bytes)
+    if raw is None:
+        return None, JSONResponse({"error": too_large_message}, status_code=413)
     try:
-        payload = await request.json()
+        payload = json.loads(raw)
     except Exception:
         return None, JSONResponse({"error": "Invalid JSON body"}, status_code=400)
     if not isinstance(payload, dict):
@@ -106,6 +176,22 @@ def _wav_response(
     )
 
 
+class _CleanupStreamingResponse(StreamingResponse):
+    """Streaming response with cleanup guaranteed even if iteration never starts."""
+
+    def __init__(self, *args: Any, cleanup: Any, **kwargs: Any) -> None:
+        self._cleanup = cleanup
+        super().__init__(*args, **kwargs)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            result = self._cleanup()
+            if inspect.isawaitable(result):
+                await result
+
+
 class _PiWebGateway:
     """Controller implementing all ``/wk/*`` endpoints for the Pi Web voice gateway."""
 
@@ -116,6 +202,9 @@ class _PiWebGateway:
         self._prefs = VoicePreferences(state)
         self._stt_lock = threading.Lock()
         self._tts_lock = threading.Lock()
+        self._auth_probe_lock = threading.Lock()
+        self._auth_probe_at = 0.0
+        self._auth_probe_state: Any = None
         self._audio_cache = AudioLruCache(max_entries=DEFAULT_AUDIO_CACHE_MAX_ENTRIES)
         self._instance_label = (
             getattr(state.settings, "display_name", None)
@@ -138,11 +227,49 @@ class _PiWebGateway:
         if auth_status == "authenticated" and self._bridge.snapshot().status == "auth_required":
             self._bridge.restart()
 
+    def _probe_docker_auth(self, *, force: bool = False) -> Any:
+        with self._auth_probe_lock:
+            now = time.monotonic()
+            if not force and self._auth_probe_state is not None and now - self._auth_probe_at < 5.0:
+                return self._auth_probe_state
+            state = self._state.docker_auth.check_status()
+            self._auth_probe_at = time.monotonic()
+            self._auth_probe_state = state
+            return state
+
     def _synthesize_wav(self, text: str, lang: str, engine: str) -> tuple[bytes, float]:
-        out_path = self._state.next_sentence_path()
         with self._tts_lock:
-            duration = float(self._state.speaker.synthesize(text, lang, out_path, engine=engine))
-        return out_path.read_bytes(), duration
+            out_path = self._state.next_sentence_path()
+            synth_kwargs: dict[str, Any] = {"engine": engine}
+            if getattr(self._state.speaker, "endpoint", None):
+                try:
+                    params = inspect.signature(self._state.speaker.synthesize).parameters
+                except TypeError, ValueError:
+                    params = {}
+                if "strip_markdown" in params:
+                    synth_kwargs["strip_markdown"] = False
+            duration = float(self._state.speaker.synthesize(text, lang, out_path, **synth_kwargs))
+            wav_bytes = out_path.read_bytes()
+        return wav_bytes, duration
+
+    def _synthesis_error_response(self, exc: Exception) -> Response:
+        if not getattr(self._state.speaker, "endpoint", None):
+            return JSONResponse({"error": f"Speech synthesis failed: {exc}"}, status_code=500)
+        text = str(exc)
+        status = getattr(exc, "status_code", None)
+        code = getattr(exc, "code", None)
+        if status is None:
+            match = re.search(r"Speech server HTTP (\d{3})", text)
+            if match:
+                status = int(match.group(1))
+            if code is None and "voice_unavailable" in text:
+                code = "voice_unavailable"
+        if isinstance(status, int) and 400 <= status < 500:
+            payload: dict[str, Any] = {"error": text}
+            if isinstance(code, str) and code:
+                payload["code"] = code
+            return JSONResponse(payload, status_code=status)
+        return JSONResponse({"error": text}, status_code=502)
 
     def _speaker_supports_streaming(self, engine: str) -> bool:
         checker = getattr(self._state.speaker, "supports_streaming", None)
@@ -163,6 +290,9 @@ class _PiWebGateway:
         return (clean_text, lang, engine, voice_key)
 
     def _resolve_tts_lang(self, payload: dict[str, Any], clean: str) -> str:
+        explicit_language = str(payload.get("language") or "").strip().lower()
+        if explicit_language and explicit_language != "auto":
+            return normalize_language(explicit_language)
         requested_voice = str(payload.get("voice") or self._prefs.voice or "en").strip().lower()
         fallback_lang = str(payload.get("fallback_language") or "en").strip().lower()
         if requested_voice != "auto":
@@ -194,12 +324,19 @@ class _PiWebGateway:
     # -- Status & settings ----------------------------------------------
 
     async def api_status(self, request: Request) -> Response:
-        self._prefs.restore_from_cookie_if_needed(request)
-        docker_state = self._state.docker_auth.current_login_state()
-        if docker_state is not None:
-            self._maybe_recover_bridge_after_auth(docker_state.status)
-
-        bridge_snap = self._bridge.snapshot().to_dict()
+        await anyio.to_thread.run_sync(
+            self._prefs.restore_from_cookie_value,
+            request.cookies.get(SETTINGS_COOKIE_NAME),
+        )
+        bridge_snap_obj = await anyio.to_thread.run_sync(self._bridge.snapshot)
+        docker_state = await anyio.to_thread.run_sync(self._state.docker_auth.current_login_state)
+        if bridge_snap_obj.status == "auth_required":
+            if docker_state is None:
+                docker_state = await anyio.to_thread.run_sync(self._probe_docker_auth)
+            if docker_state is not None and docker_state.status == "authenticated":
+                await anyio.to_thread.run_sync(self._bridge.restart)
+                bridge_snap_obj = await anyio.to_thread.run_sync(self._bridge.snapshot)
+        bridge_snap = bridge_snap_obj.to_dict()
         if docker_state is None:
             docker_payload: dict[str, Any] = {
                 "status": "auth_required"
@@ -213,6 +350,13 @@ class _PiWebGateway:
         engine = normalize_engine_id(getattr(self._state.speaker, "engine", "piper"))
         prompt_path = self._state.system_prompt_path()
         workspace = getattr(self._state.settings, "workspace", None)
+        settings_snapshot = await anyio.to_thread.run_sync(self._prefs.snapshot)
+        supports_streaming = await anyio.to_thread.run_sync(
+            self._speaker_supports_streaming, engine
+        )
+        missing_modules = await anyio.to_thread.run_sync(
+            speaker_missing_engine_modules, self._state.speaker, engine
+        )
         return JSONResponse(
             {
                 "instance": {
@@ -221,7 +365,7 @@ class _PiWebGateway:
                     "workspace": str(workspace) if workspace is not None else "",
                 },
                 "bridge": bridge_snap,
-                "settings": self._prefs.snapshot(),
+                "settings": settings_snapshot,
                 "stt": {
                     "model": getattr(self._state.transcriber, "model_name", "tinyasr"),
                     "loading": bool(getattr(self._state.transcriber, "is_loading", False)),
@@ -233,8 +377,8 @@ class _PiWebGateway:
                     "engine": engine,
                     "label": engine_info(engine).label,
                     "languages": list(engine_languages(engine)),
-                    "supports_streaming": self._speaker_supports_streaming(engine),
-                    "missing_modules": speaker_missing_engine_modules(self._state.speaker, engine),
+                    "supports_streaming": supports_streaming,
+                    "missing_modules": missing_modules,
                     "extra_name": engine_info(engine).extra_name,
                     "voices_dir": str(self._state.speaker.voices_dir),
                 },
@@ -248,15 +392,18 @@ class _PiWebGateway:
         )
 
     async def api_get_settings(self, request: Request) -> Response:
-        self._prefs.restore_from_cookie_if_needed(request)
-        return JSONResponse(self._prefs.snapshot())
+        await anyio.to_thread.run_sync(
+            self._prefs.restore_from_cookie_value,
+            request.cookies.get(SETTINGS_COOKIE_NAME),
+        )
+        return JSONResponse(await anyio.to_thread.run_sync(self._prefs.snapshot))
 
     async def api_post_settings(self, request: Request) -> Response:
         payload, err = await _read_json_object(request)
         if err is not None:
             return err
         assert payload is not None
-        snap, notes = self._prefs.update(payload)
+        snap, notes = await anyio.to_thread.run_sync(self._prefs.update, payload)
         resp = JSONResponse({"settings": snap, "notes": notes})
         set_settings_cookie(resp, snap["values"])
         return resp
@@ -274,13 +421,29 @@ class _PiWebGateway:
         partial_flag = False
 
         if "multipart/form-data" in content_type:
-            form = await request.form()
+            raw_length = request.headers.get("content-length")
+            try:
+                too_large = bool(raw_length) and int(raw_length) > (
+                    _MAX_AUDIO_UPLOAD_BYTES + _MAX_JSON_BODY_BYTES
+                )
+            except ValueError:
+                too_large = False
+            if too_large:
+                return None, JSONResponse(
+                    {"error": "Audio recording exceeds 50 MiB limit"}, status_code=413
+                )
+            try:
+                form = await request.form()
+            except _RequestBodyTooLarge:
+                raise
+            except Exception:
+                return None, JSONResponse({"error": "Invalid multipart form"}, status_code=400)
             upload = form.get("audio")
             if upload is None or not hasattr(upload, "read"):
                 return None, JSONResponse({"error": "Missing 'audio' file field"}, status_code=400)
-            audio_bytes = await upload.read()
+            audio_bytes = await upload.read(_MAX_AUDIO_UPLOAD_BYTES + 1)
             if getattr(upload, "filename", None):
-                filename = Path(str(upload.filename)).name or filename
+                filename = _safe_upload_filename(upload.filename, filename)
             if form.get("language"):
                 language_choice = str(form.get("language"))
             if form.get("voice"):
@@ -290,8 +453,14 @@ class _PiWebGateway:
             if form.get("partial") is not None:
                 partial_flag = str(form.get("partial")).lower() in ("1", "true", "yes", "on")
         else:
-            payload, err = await _read_json_object(request)
+            payload, err = await _read_json_object(
+                request,
+                max_bytes=_MAX_AUDIO_JSON_BYTES,
+                too_large_message="Audio recording exceeds 50 MiB limit",
+            )
             if err is not None:
+                if err.status_code == 413:
+                    return None, err
                 return None, JSONResponse(
                     {"error": "Expected multipart form or JSON"}, status_code=400
                 )
@@ -306,15 +475,15 @@ class _PiWebGateway:
                     {"error": f"Invalid base64 audio: {exc}"}, status_code=400
                 )
             if payload.get("filename"):
-                filename = Path(str(payload["filename"])).name or filename
+                filename = _safe_upload_filename(payload["filename"], filename)
             if payload.get("language"):
                 language_choice = str(payload["language"])
             if payload.get("voice"):
                 voice_choice = str(payload["voice"])
             if "speak" in payload:
-                speak_flag = bool(payload["speak"])
+                speak_flag = _parse_bool(payload["speak"])
             if "partial" in payload:
-                partial_flag = bool(payload["partial"])
+                partial_flag = _parse_bool(payload["partial"])
 
         if not audio_bytes:
             return None, JSONResponse({"error": "Empty audio recording"}, status_code=400)
@@ -445,7 +614,9 @@ class _PiWebGateway:
         if err is not None:
             return err
         assert payload is not None
-        clean = strip_markdown_for_speech(str(payload.get("text") or ""))
+        raw_text = str(payload.get("text") or "").strip()
+        strip_md = _parse_bool(payload.get("strip_markdown", True), default=True)
+        clean = strip_markdown_for_speech(raw_text) if strip_md else raw_text
         if not clean:
             return Response(status_code=204)
 
@@ -481,7 +652,7 @@ class _PiWebGateway:
         except (VoiceMissingError, TtsDependencyMissingError) as exc:
             return JSONResponse({"error": str(exc), "code": "voice_unavailable"}, status_code=422)
         except Exception as exc:
-            return JSONResponse({"error": f"Speech synthesis failed: {exc}"}, status_code=500)
+            return self._synthesis_error_response(exc)
 
         if not is_remote:
             sr, ch, sw = _wav_metadata(wav_bytes)
@@ -507,7 +678,7 @@ class _PiWebGateway:
         raw_text = str(payload.get("text") or "").strip()
         if not raw_text:
             return JSONResponse({"error": "text is required"}, status_code=400)
-        strip_md = bool(payload.get("strip_markdown", True))
+        strip_md = _parse_bool(payload.get("strip_markdown", True), default=True)
         clean = strip_markdown_for_speech(raw_text) if strip_md else raw_text
         if not clean:
             return Response(status_code=204)
@@ -586,15 +757,13 @@ class _PiWebGateway:
                 )
 
             async def _proxy_stream():
-                try:
-                    async for chunk in upstream_resp.aiter_bytes():
-                        if chunk:
-                            yield chunk
-                finally:
-                    await upstream_resp.aclose()
+                async for chunk in upstream_resp.aiter_bytes():
+                    if chunk:
+                        yield chunk
 
-            return StreamingResponse(
+            return _CleanupStreamingResponse(
                 _proxy_stream(),
+                cleanup=upstream_resp.aclose,
                 status_code=upstream_resp.status_code,
                 media_type=media_type,
                 headers=passthrough_headers,
@@ -625,7 +794,7 @@ class _PiWebGateway:
                     {"error": str(exc), "code": "voice_unavailable"}, status_code=422
                 )
             except Exception as exc:
-                return JSONResponse({"error": f"Speech synthesis failed: {exc}"}, status_code=500)
+                return self._synthesis_error_response(exc)
 
             sr, ch, sw = _wav_metadata(wav_bytes)
             self._audio_cache.put(
@@ -670,28 +839,42 @@ class _PiWebGateway:
             return JSONResponse({"error": f"Speech synthesis failed: {exc}"}, status_code=500)
 
         if first_chunk is None:
+            pcm_stream.cancel()
             return Response(status_code=204)
 
         first_pcm, sample_rate, channels, sample_width = first_chunk
 
         async def _body_gen():
-            collected = bytearray(first_pcm)
+            max_cache_bytes = (
+                self._audio_cache.max_item_bytes
+                if self._audio_cache.max_item_bytes > 0
+                else DEFAULT_AUDIO_CACHE_MAX_ITEM_BYTES
+            )
+            cacheable = len(first_pcm) <= max_cache_bytes
+            collected = bytearray(first_pcm) if cacheable else None
             completed = False
             try:
                 yield first_pcm
                 while True:
-                    chunk = await anyio.to_thread.run_sync(pcm_stream.next_chunk)
+                    chunk = await anyio.to_thread.run_sync(
+                        pcm_stream.next_chunk, abandon_on_cancel=True
+                    )
                     if chunk is None:
                         completed = True
                         break
                     pcm_bytes = chunk[0]
                     if pcm_bytes:
-                        collected.extend(pcm_bytes)
+                        if cacheable and collected is not None:
+                            if len(collected) + len(pcm_bytes) > max_cache_bytes:
+                                cacheable = False
+                                collected = None
+                            else:
+                                collected.extend(pcm_bytes)
                         yield pcm_bytes
             finally:
                 if not completed:
                     pcm_stream.cancel()
-            if completed and collected:
+            if completed and cacheable and collected:
                 frame_rate_bytes = max(1, sample_rate * channels * sample_width)
                 self._audio_cache.put(
                     cache_key,
@@ -711,8 +894,9 @@ class _PiWebGateway:
                     ),
                 )
 
-        return StreamingResponse(
+        return _CleanupStreamingResponse(
             _body_gen(),
+            cleanup=pcm_stream.cancel,
             media_type="audio/pcm",
             headers={
                 "X-Audio-Sample-Rate": str(sample_rate),
@@ -763,7 +947,7 @@ class _PiWebGateway:
             )
         voice_choice = str(payload.get("voice") or self._prefs.voice or "en")
         speak_flag = (
-            bool(payload["speak"])
+            _parse_bool(payload["speak"])
             if "speak" in payload
             else (self._prefs.speak and self._state.speak_enabled)
         )
@@ -785,8 +969,11 @@ class _PiWebGateway:
         )
 
     async def api_tts_test(self, request: Request) -> Response:
-        payload, _err = await _read_json_object(request)
-        raw_lang = str((payload or {}).get("language") or "en").strip().lower()
+        payload, err = await _read_json_object(request)
+        if err is not None:
+            return err
+        assert payload is not None
+        raw_lang = str(payload.get("language") or "en").strip().lower()
         try:
             lang = normalize_language(raw_lang)
         except ValueError:
@@ -806,6 +993,8 @@ class _PiWebGateway:
         except (VoiceMissingError, TtsDependencyMissingError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=422)
         except Exception as exc:
+            if getattr(self._state.speaker, "endpoint", None):
+                return self._synthesis_error_response(exc)
             return JSONResponse({"error": f"Voice test failed: {exc}"}, status_code=500)
 
         return _wav_response(wav_bytes, duration=duration, lang=lang, engine=engine)
@@ -832,7 +1021,8 @@ class _PiWebGateway:
 
     async def api_host_sandboxes(self, _request: Request) -> Response:
         items = await anyio.to_thread.run_sync(self._bridge.list_sandboxes)
-        return JSONResponse({"sandboxes": items, "bridge": self._bridge.snapshot().to_dict()})
+        snap = await anyio.to_thread.run_sync(self._bridge.snapshot)
+        return JSONResponse({"sandboxes": items, "bridge": snap.to_dict()})
 
     async def api_host_sandbox_connect(self, request: Request) -> Response:
         payload, err = await _read_json_object(request)
@@ -843,14 +1033,14 @@ class _PiWebGateway:
         if not sandbox:
             return JSONResponse({"error": "sandbox is required"}, status_code=400)
         try:
-            snap = self._bridge.connect_sandbox(sandbox)
+            snap = await anyio.to_thread.run_sync(self._bridge.connect_sandbox, sandbox)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         self._state.update_sandbox(sandbox)
         return JSONResponse({"bridge": snap.to_dict()})
 
     async def api_host_sandbox_restart(self, _request: Request) -> Response:
-        snap = self._bridge.restart()
+        snap = await anyio.to_thread.run_sync(self._bridge.restart)
         return JSONResponse({"bridge": snap.to_dict()})
 
     # -- Docker auth panel ----------------------------------------------
@@ -863,7 +1053,7 @@ class _PiWebGateway:
             return self._state.docker_auth.check_status()
 
         auth_state = await anyio.to_thread.run_sync(_check)
-        self._maybe_recover_bridge_after_auth(auth_state.status)
+        await anyio.to_thread.run_sync(self._maybe_recover_bridge_after_auth, auth_state.status)
         return JSONResponse(self._docker_auth_payload(auth_state))
 
     async def api_docker_auth_login(self, _request: Request) -> Response:
@@ -874,9 +1064,10 @@ class _PiWebGateway:
 
     async def api_get_system_prompt(self, _request: Request) -> Response:
         path = self._state.system_prompt_path()
+        text = await anyio.to_thread.run_sync(self._state.get_system_prompt)
         return JSONResponse(
             {
-                "text": self._state.get_system_prompt(),
+                "text": text,
                 "path": str(path) if path is not None else "",
             }
         )
@@ -893,9 +1084,10 @@ class _PiWebGateway:
             f"{local_msg} {sync_msg}".strip() if synced else f"{local_msg} Warning: {sync_msg}"
         )
         path = self._state.system_prompt_path()
+        text_now = await anyio.to_thread.run_sync(self._state.get_system_prompt)
         return JSONResponse(
             {
-                "text": self._state.get_system_prompt(),
+                "text": text_now,
                 "path": str(path) if path is not None else "",
                 "synced": synced,
                 "message": combined,
@@ -909,6 +1101,7 @@ def create_pi_web_gateway(
     *,
     health: Any | None = None,
     auth_token: str | None = None,
+    allowed_hosts: tuple[str, ...] = (),
     http_client: httpx.AsyncClient | None = None,
 ) -> Starlette:
     """Create the unified Starlette ASGI app serving ``pi-web`` + local voice & host APIs."""
@@ -955,6 +1148,11 @@ def create_pi_web_gateway(
     expected_token = (auth_token or "").strip() or None
     if expected_token is not None:
         app.add_middleware(TokenAuthMiddleware, expected_token=expected_token)
+    app.add_middleware(SameOriginMutationMiddleware)
+    app.add_middleware(
+        HostValidationMiddleware,
+        allowed_hosts=tuple(dict.fromkeys(h for h in allowed_hosts if h)),
+    )
 
     if health is not None:
 
@@ -981,7 +1179,7 @@ def create_pi_web_gateway(
             return JSONResponse({"status": "ok"}, status_code=200)
 
         async def _default_readyz(_request: Request):
-            snap = bridge.snapshot()
+            snap = await anyio.to_thread.run_sync(bridge.snapshot)
             ok = snap.status == "ready"
             return JSONResponse(
                 {"status": "ready" if ok else "starting", "bridge": snap.to_dict()},
@@ -996,4 +1194,59 @@ def create_pi_web_gateway(
         proxy.handle,
         methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
     )
-    return app
+
+    async def bounded_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await app(scope, receive, send)
+            return
+        path = scope.get("path") or ""
+        headers = {k.lower(): v.decode("latin-1") for k, v in scope.get("headers") or ()}
+        if path == "/wk/api/stt/transcribe":
+            content_type = headers.get(b"content-type", "").split(";", 1)[0].strip().lower()
+            if content_type == "multipart/form-data":
+                limit = _MAX_AUDIO_UPLOAD_BYTES + 1024 * 1024
+            else:
+                limit = _MAX_AUDIO_JSON_BYTES + _MAX_JSON_BODY_BYTES
+            error_message = "Audio recording exceeds 50 MiB limit"
+        elif path.startswith("/api/files/"):
+            limit = _MAX_PROXY_BODY_BYTES
+            error_message = "Upload too large"
+        else:
+            limit = 16 * 1024 * 1024
+            error_message = "Request body too large"
+        raw_length = headers.get(b"content-length")
+        if raw_length:
+            try:
+                if int(raw_length) > limit:
+                    resp = JSONResponse({"error": error_message}, status_code=413)
+                    await resp(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+        received = 0
+        response_started = False
+
+        async def limited_receive() -> dict[str, Any]:
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise _RequestBodyTooLarge()
+            return message
+
+        async def tracking_send(message: dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await app(scope, limited_receive, tracking_send)
+        except _RequestBodyTooLarge:
+            if response_started:
+                raise
+            resp = JSONResponse({"error": error_message}, status_code=413)
+            await resp(scope, receive, send)
+
+    return bounded_app

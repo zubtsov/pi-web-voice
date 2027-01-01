@@ -97,6 +97,7 @@ class DockerSandboxAuthManager:
         self._run_cmd = run_cmd or subprocess.run
         self._popen_factory = popen_factory or subprocess.Popen
         self._lock = threading.Lock()
+        self._login_op_lock = threading.RLock()
         self._login_proc: Any | None = None
         self._login_state: DockerAuthState | None = None
 
@@ -229,7 +230,11 @@ class DockerSandboxAuthManager:
 
     def start_login(self, *, wait_for_code_seconds: float = 4.0) -> DockerAuthState:
         """Start ``sbx login`` in the background and capture its URL + confirmation code."""
-        self.cancel_login()
+        with self._login_op_lock:
+            return self._start_login_locked(wait_for_code_seconds=wait_for_code_seconds)
+
+    def _start_login_locked(self, *, wait_for_code_seconds: float = 4.0) -> DockerAuthState:
+        self._cancel_login_locked()
         if not self._sbx_available():
             return DockerAuthState(
                 status="missing",
@@ -320,9 +325,19 @@ class DockerSandboxAuthManager:
 
     def current_login_state(self) -> DockerAuthState | None:
         with self._lock:
+            if self._login_state is None:
+                return None
+            if self._login_proc is not None and self._login_proc.poll() is not None:
+                self._login_proc = None
+                self._login_state = None
+                return None
             return self._login_state
 
     def cancel_login(self) -> None:
+        with self._login_op_lock:
+            self._cancel_login_locked()
+
+    def _cancel_login_locked(self) -> None:
         with self._lock:
             proc, self._login_proc = self._login_proc, None
             self._login_state = None

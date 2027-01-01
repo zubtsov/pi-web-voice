@@ -13,7 +13,7 @@ All microphone audio, speech recognition, and speech synthesis stay strictly on 
   - Instant speech mute & graceful steering by default while Pi is busy (stops speaking immediately without aborting the running command; configurable to Follow-up or Interrupt in Host settings)
   - Replay last assistant reply
   - Voice command for new sessions (`"new session"`, `"neue Session"` / `"neue Sitzung"`, `"новая сессия"` / `"новую сессию"`)
-- **Zero-buffer SSE reverse proxy** preserving upstream cookies, CSRF `Origin`/`Host`/`Referer` alignment, and redirect rewriting.
+- **Zero-buffer SSE reverse proxy** preserving upstream cookies and client `Origin`/`Host`/`Referer` values for upstream CSRF checks, validating gateway hosts/mutations, and rewriting redirects.
 - **Flexible speech backend** powered by [`zubtsov/local-speech-server`](https://github.com/zubtsov/local-speech-server) either in-process or over loopback HTTP (`--speech-server-url`).
 - **Pluggable host hooks** for embedding inside a sandbox orchestrator (sandbox switcher, Docker login, host browser MCP controls, editable `APPEND_SYSTEM.md` prompt, health/metrics).
 
@@ -26,8 +26,12 @@ All microphone audio, speech recognition, and speech synthesis stay strictly on 
 sbx create --name my-pi ghcr.io/zubtsov/my-pi:latest .
 
 # 2. Run pi-web-voice connected to the sandbox (manages pi-web, port publishing, sandbox switching & sbx login)
-uvx --from git+https://github.com/zubtsov/pi-web-voice pi-web-voice --sandbox my-pi
+uvx --from "pi-web-voice[local-speech] @ git+https://github.com/zubtsov/pi-web-voice" pi-web-voice --sandbox my-pi
 ```
+
+When the sandbox includes `/home/agent/.local/bin/pi-web-pdf-proxy.mjs` (as the `my-pi` kit does), the bridge automatically launches it so chat-attached PDFs are staged outside the workspace instead of being written into the project directory.
+
+Gateway requests must use a loopback/IP `Host` header; when accessing it through a custom hostname, add it to the comma-separated `PI_WEB_VOICE_ALLOWED_HOSTS` environment variable (or bind `--host` to that hostname).
 
 ### With an external `@agegr/pi-web` URL
 
@@ -36,7 +40,7 @@ uvx --from git+https://github.com/zubtsov/pi-web-voice pi-web-voice --sandbox my
 npx @agegr/pi-web@latest --port 30141 --no-open
 
 # 2. Run pi-web-voice in front of it
-uvx --from git+https://github.com/zubtsov/pi-web-voice pi-web-voice --pi-web-url http://127.0.0.1:30141
+uvx --from "pi-web-voice[local-speech] @ git+https://github.com/zubtsov/pi-web-voice" pi-web-voice --pi-web-url http://127.0.0.1:30141
 
 # Or share a running local-speech-server instance:
 pi-web-voice --sandbox my-pi --speech-server-url http://127.0.0.1:7900

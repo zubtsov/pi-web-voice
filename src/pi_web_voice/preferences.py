@@ -51,6 +51,20 @@ VOICE_TEST_SAMPLES: dict[str, str] = {
 }
 
 
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+    return bool(value)
+
+
 def decode_settings_cookie(raw: Any) -> dict[str, Any]:
     """Decode a URL-encoded or plain JSON settings cookie value into a dict."""
     if not isinstance(raw, str) or not raw.strip():
@@ -149,6 +163,7 @@ class VoicePreferences:
     def __init__(self, state: Any) -> None:
         self._state = state
         self._lock = threading.Lock()
+        self._update_lock = threading.RLock()
         self._cookie_restored = False
         self.language: str = "en"
         self.voice: str = "en"
@@ -181,6 +196,8 @@ class VoicePreferences:
         valid_voice_langs = {"auto", *engine_languages(engine)}
         if saved.get("voice") in valid_voice_langs:
             self.voice = str(saved["voice"])
+        if self.voice != "auto" and self.voice not in engine_languages(engine):
+            self.voice = "auto"
         raw_whisper = saved.get("whisper_model")
         if isinstance(raw_whisper, str) and raw_whisper.strip():
             try:
@@ -260,20 +277,29 @@ class VoicePreferences:
 
     def restore_from_cookie_if_needed(self, request: Request) -> None:
         """Apply browser settings cookie on standalone runs without a server SettingsStore."""
+        self.restore_from_cookie_value(request.cookies.get(SETTINGS_COOKIE_NAME))
+
+    def restore_from_cookie_value(self, raw_cookie: str | None) -> None:
         store = getattr(self._state, "settings_store", None)
         if store is not None and store.enabled:
             return
-        with self._lock:
-            if self._cookie_restored:
+        with self._update_lock:
+            with self._lock:
+                if self._cookie_restored:
+                    return
+            saved = decode_settings_cookie(raw_cookie)
+            if not saved:
                 return
-        saved = decode_settings_cookie(request.cookies.get(SETTINGS_COOKIE_NAME))
-        if not saved:
-            return
-        with self._lock:
-            self._cookie_restored = True
-        self.update(saved, preload=False)
+            self._update_locked(saved, preload=False)
 
     def update(
+        self, payload: dict[str, Any], *, preload: bool = True
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Serialize the full read-modify-snapshot-save cycle."""
+        with self._update_lock:
+            return self._update_locked(payload, preload=preload)
+
+    def _update_locked(
         self, payload: dict[str, Any], *, preload: bool = True
     ) -> tuple[dict[str, Any], list[str]]:
         notes: list[str] = []
@@ -284,10 +310,10 @@ class VoicePreferences:
                 if raw_lang in {"auto", "en", "de", "ru"}:
                     self.language = raw_lang
             if "speak" in payload:
-                self.speak = bool(payload["speak"])
+                self.speak = _as_bool(payload["speak"])
                 self._state.set_speak_enabled(self.speak)
             if "concise_voice" in payload:
-                self.concise_voice = bool(payload["concise_voice"])
+                self.concise_voice = _as_bool(payload["concise_voice"])
             if "barge_in_mode" in payload:
                 raw_mode = str(payload["barge_in_mode"] or "steer").strip().lower()
                 if raw_mode in _VALID_BARGE_IN_MODES:

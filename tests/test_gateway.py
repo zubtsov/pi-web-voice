@@ -74,6 +74,12 @@ def _mock_upstream_client() -> httpx.AsyncClient:
                 302,
                 headers={"location": "http://127.0.0.1:30141/sessions"},
             )
+        if request.url.path == "/with-length":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain", "content-length": "5"},
+                content=b"hello",
+            )
         return httpx.Response(200, json={"path": request.url.path})
 
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -92,8 +98,14 @@ def test_html_injection_is_idempotent():
 
 def test_bind_security_policy():
     assert validate_bind_security("127.0.0.1") is None
+    assert validate_bind_security("127.0.0.2") is None
+    assert validate_bind_security("::1") is None
     with pytest.raises(ValueError, match="Refusing to bind"):
         validate_bind_security("0.0.0.0", allow_remote=False)
+    with pytest.raises(ValueError, match="Refusing to bind"):
+        validate_bind_security("127.0.0.1.example.com", allow_remote=False)
+    with pytest.raises(ValueError, match="Refusing to bind"):
+        validate_bind_security("127.evil.example", allow_remote=False)
     warn = validate_bind_security("0.0.0.0", allow_remote=True, auth_token=None)
     assert warn and "WARNING" in warn
     assert validate_bind_security("0.0.0.0", allow_remote=True, auth_token="secret") is None
@@ -111,7 +123,7 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
     bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
     app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         # Proxied HTML gets Voice Dock CSS/JS injected
         home = client.get("/")
         assert home.status_code == 200
@@ -128,6 +140,12 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
         assert sse.status_code == 200
         assert "text/event-stream" in sse.headers["content-type"]
         assert "text_delta" in sse.text
+
+        # Uncompressed streamed responses keep their upstream Content-Length
+        sized = client.get("/with-length")
+        assert sized.status_code == 200
+        assert sized.text == "hello"
+        assert sized.headers["content-length"] == "5"
 
         # Upstream redirects stay on gateway origin
         redir = client.get("/redirect", follow_redirects=False)
@@ -171,6 +189,15 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
         assert body["new_session"] is True
         assert body["prompt_text"] == "check status"
         assert body["partial"] is False
+
+        weird_name = client.post(
+            "/wk/api/stt/transcribe",
+            json={
+                "audio_b64": base64.b64encode(b"audio").decode("ascii"),
+                "filename": "..",
+            },
+        )
+        assert weird_name.status_code == 200
 
         # Partial streaming STT does not trigger new_session command and marks partial=True
         partial = client.post(
@@ -216,6 +243,23 @@ def test_gateway_proxy_and_voice_endpoints(tmp_path):
         assert wav.status_code == 200
         assert wav.headers["content-type"] == "audio/wav"
         assert client.post("/wk/api/tts/test", json={"language": "en"}).status_code == 200
+        assert (
+            client.post(
+                "/wk/api/tts/test",
+                content=b"not-json",
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 400
+        )
+        assert client.post("/wk/api/tts/test", json=["bad"]).status_code == 400
+        assert (
+            client.post(
+                "/wk/api/tts/test",
+                content=b"{}",
+                headers={"content-type": "text/plain"},
+            ).status_code
+            == 415
+        )
 
         # System prompt round-trip
         sp = client.put("/wk/api/host/system-prompt", json={"text": "Be concise."})
@@ -243,8 +287,10 @@ def test_gateway_token_auth(tmp_path):
         auth_token="s3cr3t",
         http_client=_mock_upstream_client(),
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.get("/healthz").status_code == 200
+        assert client.get("/readyz").status_code == 401
+        assert client.get("/readyz", headers={"Authorization": "Bearer s3cr3t"}).status_code == 200
         assert client.get("/wk/api/status").status_code == 401
         assert (
             client.get("/wk/api/status", headers={"Authorization": "Bearer s3cr3t"}).status_code
@@ -253,6 +299,77 @@ def test_gateway_token_auth(tmp_path):
         res = client.get("/wk/api/status?token=s3cr3t")
         assert res.status_code == 200
         assert "wk_auth_token=s3cr3t" in res.headers.get("set-cookie", "")
+    state.close()
+
+
+def test_gateway_streams_request_bodies_to_upstream(tmp_path):
+    received: dict[str, object] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = await request.aread()
+        received["body"] = body
+        received["content_length"] = request.headers.get("content-length")
+        return httpx.Response(200, json={"bytes": len(body)})
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state,
+        bridge,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    payload = b"x" * (256 * 1024)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/files/upload", content=payload)
+        assert response.status_code == 200
+        assert response.json() == {"bytes": len(payload)}
+    assert received["body"] == payload
+    assert received["content_length"] == str(len(payload))
+    state.close()
+
+
+def test_gateway_rejects_oversized_audio_and_quotes_special_auth_tokens(tmp_path, monkeypatch):
+    import pi_web_voice.gateway as gateway_mod
+
+    monkeypatch.setattr(gateway_mod, "_MAX_AUDIO_UPLOAD_BYTES", 8)
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state,
+        bridge,
+        auth_token="a b;c=d",
+        http_client=_mock_upstream_client(),
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        payload = {"audio_b64": base64.b64encode(b"123456789").decode("ascii")}
+        assert (
+            client.post(
+                "/wk/api/stt/transcribe",
+                json=payload,
+                headers={"Authorization": "Bearer a b;c=d"},
+            ).status_code
+            == 413
+        )
+        multipart = client.post(
+            "/wk/api/stt/transcribe",
+            files={"audio": ("clip.webm", b"123456789", "audio/webm")},
+            headers={"Authorization": "Bearer a b;c=d"},
+        )
+        assert multipart.status_code == 413
+
+        login = client.get("/wk/api/status?token=a%20b%3Bc%3Dd")
+        assert login.status_code == 200
+        assert client.get("/wk/api/status").status_code == 200
     state.close()
 
 
@@ -315,7 +432,7 @@ def test_remote_piper_voices_discovered_from_speech_server(tmp_path, monkeypatch
     )
     bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
     app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         settings = client.get("/wk/api/settings").json()
         assert settings["values"]["whisper_model"] == "tinyasr"
         assert settings["values"]["language"] == "en"
@@ -348,7 +465,7 @@ def test_remote_speaker_missing_engine_modules(tmp_path):
     )
     bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
     app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         status = client.get("/wk/api/status").json()
         assert status["tts"]["engine"] == "kartoffel-nano"
         assert status["tts"]["missing_modules"] == []
@@ -364,7 +481,7 @@ def test_remote_speaker_missing_engine_modules(tmp_path):
         speaker=missing_speaker,
     )
     app2 = create_pi_web_gateway(state2, bridge, http_client=_mock_upstream_client())
-    with TestClient(app2) as client:
+    with TestClient(app2, base_url="http://127.0.0.1") as client:
         status2 = client.get("/wk/api/status").json()
         assert status2["tts"]["missing_modules"] == ["onnxruntime"]
         assert status2["settings"]["missing_engine_modules"] == ["onnxruntime"]
@@ -426,7 +543,7 @@ def test_tts_compress_short_circuit_pi_web_and_fallback(tmp_path):
     app = create_pi_web_gateway(
         state, bridge, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         # Already short message short-circuits without creating an LLM session
         short_resp = client.post("/wk/api/tts/compress", json={"text": "All tests passed."})
         assert short_resp.status_code == 200
@@ -466,7 +583,7 @@ def test_tts_compress_short_circuit_pi_web_and_fallback(tmp_path):
     )
     bridge_down = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: False)
     app_fb = create_pi_web_gateway(state_fb, bridge_down, http_client=_mock_upstream_client())
-    with TestClient(app_fb) as client:
+    with TestClient(app_fb, base_url="http://127.0.0.1") as client:
         fb = client.post(
             "/wk/api/tts/compress",
             json={
@@ -507,7 +624,7 @@ def test_gateway_tts_stream_and_lru_cache(tmp_path):
     bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
     app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         status = client.get("/wk/api/status").json()
         assert status["tts"]["supports_streaming"] is True
 
@@ -602,7 +719,7 @@ def test_gateway_tts_stream_proxies_remote_speech_server(tmp_path):
     app = create_pi_web_gateway(
         state, bridge, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
     )
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         status = client.get("/wk/api/status").json()
         assert status["tts"]["supports_streaming"] is True
 
@@ -616,4 +733,267 @@ def test_gateway_tts_stream_proxies_remote_speech_server(tmp_path):
         assert res.headers["x-audio-cache"] == "miss"
         assert res.headers["x-audio-sample-rate"] == "22050"
         assert len(res.content) == 64
+    state.close()
+
+
+def test_gateway_maps_remote_speech_errors(tmp_path):
+    class _FailingRemoteSpeaker(_StubSpeaker):
+        endpoint = "http://127.0.0.1:7900"
+
+        def synthesize(self, text, lang, out_path, engine=None):
+            raise RuntimeError(
+                "Speech server HTTP 422 at http://127.0.0.1:7900/v1/tts/synthesize: "
+                "No EN voice (voice_unavailable)"
+            )
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_FailingRemoteSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(state, bridge, http_client=_mock_upstream_client())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        res = client.post("/wk/api/tts/synthesize", json={"text": "Hello"})
+        assert res.status_code == 422
+        body = res.json()
+        assert body["code"] == "voice_unavailable"
+        assert "No EN voice" in body["error"]
+    state.close()
+
+
+def test_gateway_rejects_foreign_hosts_and_cross_site_mutations(tmp_path):
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state,
+        bridge,
+        allowed_hosts=("my-pi.local",),
+        http_client=_mock_upstream_client(),
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert client.get("/wk/api/status", headers={"Host": "evil.example"}).status_code == 403
+        assert client.get("/wk/api/status", headers={"Host": "my-pi.local:7860"}).status_code == 200
+        assert (
+            client.post(
+                "/wk/api/settings",
+                json={"language": "de"},
+                headers={"Origin": "http://evil.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/wk/api/settings",
+                json={"language": "de"},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            ).status_code
+            == 403
+        )
+        same_origin = client.post(
+            "/wk/api/settings",
+            json={"language": "de"},
+            headers={"Origin": "http://127.0.0.1", "Sec-Fetch-Site": "same-origin"},
+        )
+        assert same_origin.status_code == 200
+        assert (
+            client.get("/wk/api/status", headers={"Sec-Fetch-Site": "cross-site"}).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                "/wk/api/host/sandboxes", headers={"Sec-Fetch-Site": "cross-site"}
+            ).status_code
+            == 403
+        )
+    state.close()
+
+
+def test_origin_matching_requires_scheme_and_effective_port():
+    from pi_web_voice.security import origin_matches_host
+
+    assert origin_matches_host("https://127.0.0.1", "127.0.0.1:80", request_scheme="https") is False
+    assert origin_matches_host("http://127.0.0.1", "127.0.0.1:443", request_scheme="http") is False
+    assert origin_matches_host("http://127.0.0.1", "127.0.0.1", request_scheme="http") is True
+    assert origin_matches_host("https://127.0.0.1", "127.0.0.1:443", request_scheme="https") is True
+    assert origin_matches_host("http://127.0.0.1:7860", "127.0.0.1:7860") is True
+
+
+def test_gateway_chunked_oversized_requests_return_413(tmp_path, monkeypatch):
+    import pi_web_voice.gateway as gateway_mod
+
+    received: list[bytes] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = await request.aread()
+        received.append(body)
+        return httpx.Response(200, json={"bytes": len(body)})
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state,
+        bridge,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(gateway_mod, "_MAX_AUDIO_UPLOAD_BYTES", 8)
+    monkeypatch.setattr(gateway_mod, "_MAX_PROXY_BODY_BYTES", 64)
+
+    def oversized_multipart():
+        yield b'--b\r\nContent-Disposition: form-data; name="audio"; filename="a.webm"\r\n\r\n'
+        for _ in range(17):
+            yield b"x" * 65536
+        yield b"\r\n--b--\r\n"
+
+    def oversized_proxy():
+        for _ in range(4):
+            yield b"x" * 32
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        stt = client.post(
+            "/wk/api/stt/transcribe",
+            content=oversized_multipart(),
+            headers={"content-type": "multipart/form-data; boundary=b"},
+        )
+        assert stt.status_code == 413
+        proxied = client.post(
+            "/api/files/upload",
+            content=oversized_proxy(),
+            headers={"content-type": "application/octet-stream"},
+        )
+        assert proxied.status_code == 413
+    assert received == []
+    state.close()
+
+
+def test_preferences_cookie_restore_waits_for_actual_cookie(tmp_path):
+    import json
+
+    from pi_web_voice.preferences import VoicePreferences
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    prefs = VoicePreferences(state)
+    prefs.restore_from_cookie_value(None)
+    assert prefs.language == "en"
+    prefs.restore_from_cookie_value(json.dumps({"language": "de"}))
+    assert prefs.language == "de"
+    state.close()
+
+
+def test_preferences_concurrent_updates_are_serialized(tmp_path):
+    import threading
+    import time
+
+    from pi_web_voice.preferences import VoicePreferences
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        settings_path=tmp_path / "settings.json",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    prefs = VoicePreferences(state)
+    original_snapshot = prefs.snapshot
+    a_snapshot_entered = threading.Event()
+    b_snapshot_entered = threading.Event()
+    release_a = threading.Event()
+
+    def slow_snapshot():
+        if threading.current_thread().name == "update-a":
+            a_snapshot_entered.set()
+            release_a.wait(2.0)
+        elif threading.current_thread().name == "update-b":
+            b_snapshot_entered.set()
+        return original_snapshot()
+
+    prefs.snapshot = slow_snapshot  # type: ignore[method-assign]
+    a_done = threading.Event()
+
+    def run_a():
+        prefs.update({"language": "de"}, preload=False)
+        a_done.set()
+
+    thread_a = threading.Thread(target=run_a, name="update-a")
+    thread_a.start()
+    assert a_snapshot_entered.wait(2.0)
+    thread_b = threading.Thread(
+        target=lambda: prefs.update({"voice": "ru"}, preload=False),
+        name="update-b",
+    )
+    thread_b.start()
+    time.sleep(0.1)
+    assert not b_snapshot_entered.is_set()
+    release_a.set()
+    thread_a.join(2.0)
+    thread_b.join(2.0)
+    assert a_done.is_set()
+    final = original_snapshot()
+    assert final["values"]["language"] == "de"
+    assert final["values"]["voice"] == "ru"
+    saved = state.settings_store.load()
+    assert saved["language"] == "de"
+    assert saved["voice"] == "ru"
+    state.close()
+
+
+def test_proxy_preserves_host_origin_and_strips_gateway_token(tmp_path):
+    seen: list[dict[str, object]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            {
+                "host": request.headers.get("host"),
+                "origin": request.headers.get("origin"),
+                "referer": request.headers.get("referer"),
+                "url": str(request.url),
+                "raw_path": request.url.raw_path,
+            }
+        )
+        return httpx.Response(200, json={"ok": True})
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state,
+        bridge,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        res = client.get(
+            "/api/ping?token=gateway-secret&x=1",
+            headers={
+                "Origin": "http://127.0.0.1:7860",
+                "Referer": "http://127.0.0.1:7860/?token=gateway-secret&foo=bar",
+            },
+        )
+        assert res.status_code == 200
+        encoded = client.get("/api/sessions/a%2Fb")
+        assert encoded.status_code == 200
+    assert seen[0]["host"] == "127.0.0.1:7860"
+    assert seen[0]["origin"] == "http://127.0.0.1:7860"
+    assert seen[0]["referer"] == "http://127.0.0.1:7860/?foo=bar"
+    assert seen[0]["url"] == "http://127.0.0.1:30141/api/ping?x=1"
+    assert seen[1]["raw_path"] == b"/api/sessions/a%2Fb"
     state.close()
