@@ -33,6 +33,19 @@ _PREFIX_NOISE_RE = re.compile(
     r"^(?:summary|spoken\s+summary|tl;dr|voice\s+reply|zusammenfassung|кратко)\s*[:\-–—]\s*",
     re.IGNORECASE,
 )
+_SPECIAL_SPEECH_CHARS_RE = re.compile(
+    r"[()\[\]{}/\\+=<>×÷±≈≅≃≠≤≥~°%‰∞√∑∏∆∫πΩ→←↔⇒⇔↑↓$€£¥₽¢&@#^|_*·⋅µμ−²³⁰¹⁴⁵⁶⁷⁸⁹½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞]"
+)
+_NUMERIC_RANGE_RE = re.compile(r"\d\s*[-–—−]\s*\d")
+_SIGNED_NUMBER_RE = re.compile(r"(?<!\w)[-–—−]\d")
+_DECIMAL_NUMBER_RE = re.compile(r"\d+[.,]\d+")
+_NUMBER_WITH_UNIT_RE = re.compile(
+    r"\b\d+\s*(?:[kmcµμn]?m|kg|mg|ms|ns|min|hr|hrs|sec|secs|hz|khz|mhz|ghz|"
+    r"kb|mb|gb|tb|kib|mib|gib|tib|bps|kbps|mbps|gbps|mph|kph|fps|px|rem|db|"
+    r"mv|kv|ma|mw|kw|wh|kwh|mol|kpa|hpa|pa|bar|psi|lb|lbs|oz|ft|yd|mi|ml|cl|dl|ha)\b"
+    r"|\b\d+(?:ms|ns|s|m|g|h|l|v|w|a|n|j|k|c|f)\b",
+    re.IGNORECASE,
+)
 
 
 def resolve_target_language(text: str, *, voice_choice: str, fallback_language: str) -> str:
@@ -50,6 +63,17 @@ def resolve_target_language(text: str, *, voice_choice: str, fallback_language: 
         return normalize_language((fallback_language or "en").strip().lower())
     except ValueError:
         return "en"
+
+
+def needs_speech_normalization(text: str) -> bool:
+    """Return True when text contains symbols, ranges, decimals, or units needing verbalization."""
+    return bool(
+        _SPECIAL_SPEECH_CHARS_RE.search(text)
+        or _NUMERIC_RANGE_RE.search(text)
+        or _SIGNED_NUMBER_RE.search(text)
+        or _DECIMAL_NUMBER_RE.search(text)
+        or _NUMBER_WITH_UNIT_RE.search(text)
+    )
 
 
 def is_already_concise(clean_text: str) -> bool:
@@ -104,15 +128,39 @@ def build_compression_prompt(text: str, *, language: str) -> tuple[str, str]:
     lang_label = _LANGUAGE_NAMES.get(language, language or "the same language as the input")
     clipped = text[:_MAX_INPUT_CHARS]
     system_prompt = (
-        "You rewrite assistant replies into brief spoken voice responses. "
-        f"Reply strictly in {lang_label}. "
-        f"Use at most {TARGET_MAX_WORDS} words (1 to 2 short natural sentences, under 10 seconds aloud). "
+        "You rewrite assistant replies into brief, natural spoken voice responses ready to be "
+        f"read aloud verbatim by a text-to-speech engine. Reply strictly in {lang_label}. "
+        f"Aim for at most {TARGET_MAX_WORDS} words (1 to 2 short natural sentences, under 10 "
+        "seconds aloud); when key values, ranges, or units must be spelled out as words, "
+        "allow slightly more words rather than dropping essential figures or keeping raw symbols. "
         "Keep only the core answer, outcome, or next step. "
-        "Plain spoken prose only: no markdown, no lists, no code, no URLs, and no intro label."
+        "Follow these verbalization rules so no special characters remain:\n"
+        "- Never output or pronounce parentheses (), brackets [], or braces {}; weave important "
+        "parenthetical details smoothly into the sentence or omit redundant ones.\n"
+        "- Express numeric ranges joined by dashes (e.g. 34–35) naturally as spoken ranges "
+        "(e.g. 'between thirty four and thirty five', or 'from X to Y' where more natural).\n"
+        "- Replace mathematical, comparison, and typographic symbols with spoken words "
+        "(e.g. ≈ or ~ -> 'approximately', ≠ -> 'not equal to', ≤/≥ -> 'less/greater than or "
+        "equal to', </> -> 'less/greater than', = -> 'equals', ± -> 'plus or minus', "
+        "× -> 'times', ÷ -> 'divided by', + -> 'plus', leading -/–/— before a number -> "
+        "'minus', % -> 'percent', ° -> 'degrees', currency symbols -> spoken currency names, "
+        "arrows -> 'to' or 'leads to', & -> 'and').\n"
+        "- Interpret slashes (/) by context instead of saying 'slash': read rates and compound "
+        "units as 'per' (e.g. m/s -> 'meters per second', km/h -> 'kilometers per hour'), "
+        "arithmetic or formulas as 'divided by', simple fractions naturally (e.g. 1/2 -> 'one "
+        "half'), and alternatives as 'or' (e.g. and/or -> 'and or').\n"
+        "- Write numbers, decimals, and unit abbreviations as natural spoken words in "
+        f"{lang_label} (e.g. 7.5 -> 'seven and a half', 9.4 -> 'nine point four', "
+        "km/h -> 'kilometers per hour', m/s -> 'meters per second', ms -> 'milliseconds', "
+        "MB -> 'megabytes', kg -> 'kilograms').\n"
+        "- Turn label-value lines (e.g. 'Label: value') into fluent sentences without colons.\n"
+        "Plain spoken prose only: no markdown, no lists, no code, no URLs, no symbols, no raw "
+        "abbreviations, no parentheses, no slashes, and no intro label."
     )
     user_prompt = (
-        "Compress the following assistant message into a concise spoken reply "
-        f"({TARGET_MAX_WORDS} words max, under 10 seconds aloud, in {lang_label}):\n\n"
+        "Rewrite the following assistant message as a concise, natural spoken reply ready to be "
+        f"read aloud verbatim in {lang_label} (spell out symbols, ranges, decimals, and units; "
+        "no parentheses, brackets, slashes, or markdown):\n\n"
         f"{clipped}"
     )
     return system_prompt, user_prompt
@@ -151,7 +199,7 @@ async def _compress_via_direct_llm(
                 "model": model,
                 "instructions": system_prompt,
                 "input": user_prompt,
-                "max_output_tokens": 120,
+                "max_output_tokens": 160,
             },
             timeout=timeout,
         )
@@ -177,7 +225,7 @@ async def _compress_via_direct_llm(
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "max_tokens": 120,
+            "max_tokens": 160,
         },
         timeout=timeout,
     )
@@ -389,7 +437,7 @@ async def compress_for_voice(
     target_lang = resolve_target_language(
         clean, voice_choice=voice_choice, fallback_language=fallback_language
     )
-    if is_already_concise(clean):
+    if is_already_concise(clean) and not needs_speech_normalization(clean):
         return {
             "text": clean,
             "compressed": False,

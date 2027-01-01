@@ -603,6 +603,93 @@ def test_tts_compress_short_circuit_pi_web_and_fallback(tmp_path):
     state_fb.close()
 
 
+def test_tts_compress_verbalizes_short_text_with_special_chars(tmp_path):
+    from pi_web_voice.voice_compress import build_compression_prompt, needs_speech_normalization
+
+    # Plain prose stays on the fast short-circuit path.
+    assert needs_speech_normalization("All tests passed.") is False
+    assert needs_speech_normalization("Everything is up-to-date now.") is False
+    assert needs_speech_normalization("Updated 3 files and restarted the app.") is False
+
+    # Special symbols, parentheses, ranges, decimals, slashes, and units trigger LLM rewriting.
+    wind_sample = "Gusts (34–35 km/h): ≈ 9.4–9.7 m/s\nSustained wind (27 km/h): 7.5 m/s"
+    assert needs_speech_normalization(wind_sample) is True
+    assert needs_speech_normalization("x ≈ 10") is True
+    assert needs_speech_normalization("1/2 cup") is True
+    assert needs_speech_normalization("a / b") is True
+    assert needs_speech_normalization("Temp: -5°C") is True
+    assert needs_speech_normalization("34-35") is True
+    assert needs_speech_normalization("Latency is 120 ms") is True
+    assert needs_speech_normalization("Size is 5GB") is True
+    assert needs_speech_normalization("Value is 7.5") is True
+
+    sys_prompt, user_prompt = build_compression_prompt(wind_sample, language="en")
+    assert "parentheses ()" in sys_prompt
+    assert "between thirty four and thirty five" in sys_prompt
+    assert "approximately" in sys_prompt
+    assert "divided by" in sys_prompt
+    assert "meters per second" in sys_prompt
+    assert "seven and a half" in sys_prompt
+    assert "English" in user_prompt
+
+    created_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/agent/sess-w":
+            return httpx.Response(
+                200,
+                json={"running": False, "state": {"cwd": "/workspace"}},
+            )
+        if request.url.path == "/api/agent/new":
+            import json as _json
+
+            created_bodies.append(_json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"success": True, "sessionId": "tmp-wind-1"})
+        if request.url.path == "/api/agent/tmp-wind-1/events":
+            sse = (
+                b'data: {"type":"message_update","assistantMessageEvent":'
+                b'{"type":"text_delta","delta":"Gusts between thirty four and thirty five '
+                b"kilometers per hour are approximately nine point four to nine point seven "
+                b"meters per second. Sustained wind of twenty seven kilometers per hour is "
+                b'seven and a half meters per second."}}\n\n'
+                b'data: {"type":"agent_end"}\n\n'
+            )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=sse,
+            )
+        if request.url.path in ("/api/agent/tmp-wind-1", "/api/sessions/delete"):
+            return httpx.Response(200, json={"success": True})
+        return httpx.Response(404)
+
+    state = VoiceGatewayState(
+        voices_dir=tmp_path,
+        tts_dir=tmp_path / "tts-wind",
+        transcriber=_StubTranscriber(),
+        speaker=_StubSpeaker(tmp_path),
+    )
+    bridge = StaticUpstreamBridge("http://127.0.0.1:30141", probe_fn=lambda _u: True)
+    app = create_pi_web_gateway(
+        state, bridge, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        res = client.post(
+            "/wk/api/tts/compress",
+            json={"text": wind_sample, "session_id": "sess-w", "voice": "en"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["source"] == "pi_web_llm"
+        assert body["compressed"] is True
+        assert "between thirty four and thirty five" in body["text"]
+        assert "approximately" in body["text"]
+        assert "seven and a half meters per second" in body["text"]
+        assert len(created_bodies) == 1
+        assert "parentheses ()" in created_bodies[0]["message"]
+    state.close()
+
+
 class _StreamingStubSpeaker(_StubSpeaker):
     def __init__(self, voices_dir: Path, engine: str = "piper") -> None:
         super().__init__(voices_dir, engine=engine)
